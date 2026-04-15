@@ -1,131 +1,127 @@
-import os
 import torch
 import torch.nn as nn
-from torchvision import transforms
+from torchvision import transforms, models
 from torchvision.models import efficientnet_b1, EfficientNet_B1_Weights
-from icrawler.builtin import BingImageCrawler
 from PIL import Image
+import os
 import json
 
 # =========================
 # CONFIG
 # =========================
-CLASSES = [
-    "bicicleta", "gafas", "guitarra", "mochila", "paraguas",
-    "reloj", "silla", "taza", "teclado", "zapato"
-]
-
-NUM_IMAGES_PER_CLASS = 100  # → total ~1000
-TEST_DIR = "test_data"
 MODELS_DIR = "models"
+TEST_DIR = "test_data"
+CLASSES_PATH = "classes.json"
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # =========================
-# DESCARGA DATASET
+# CARGAR CLASES
 # =========================
-def download_data():
-    for cls in CLASSES:
-        path = os.path.join(TEST_DIR, cls)
-        os.makedirs(path, exist_ok=True)
-
-        print(f"Descargando {cls}...")
-
-        crawler = BingImageCrawler(storage={'root_dir': path})
-        crawler.crawl(keyword=f"{cls} objeto real foto", max_num=NUM_IMAGES_PER_CLASS)
+with open(CLASSES_PATH, "r") as f:
+    CLASS_NAMES = json.load(f)
 
 # =========================
 # TRANSFORMS
 # =========================
 weights = EfficientNet_B1_Weights.DEFAULT
-mean = weights.transforms().mean
-std = weights.transforms().std
 
 transform = transforms.Compose([
     transforms.Resize((224, 224)),
     transforms.ToTensor(),
-    transforms.Normalize(mean=mean, std=std),
+    transforms.Normalize(
+        mean=weights.transforms().mean,
+        std=weights.transforms().std
+    ),
 ])
 
 # =========================
-# LOAD MODEL
+# CARGAR MODELO SEGÚN NOMBRE
 # =========================
 def load_model(path):
-    model = efficientnet_b1(weights=None)
-    model.classifier[1] = nn.Linear(model.classifier[1].in_features, len(CLASSES))
-    model.load_state_dict(torch.load(path, map_location=DEVICE))
+    name = os.path.basename(path).lower()
+
+    if "mobilenet" in name:
+        model = models.mobilenet_v3_large(weights=None)
+        in_features = model.classifier[3].in_features
+        model.classifier[3] = nn.Linear(in_features, len(CLASS_NAMES))
+
+    elif "resnet" in name:
+        model = models.resnet50(weights=None)
+        in_features = model.fc.in_features
+        model.fc = nn.Linear(in_features, len(CLASS_NAMES))
+
+    else:
+        model = efficientnet_b1(weights=None)
+        in_features = model.classifier[1].in_features
+        model.classifier[1] = nn.Linear(in_features, len(CLASS_NAMES))
+
+    model.load_state_dict(torch.load(path, map_location=DEVICE, weights_only=True))
     model.to(DEVICE)
     model.eval()
+
+    # 🔥 FP16 para acelerar (solo GPU)
+    if DEVICE.type == "cuda":
+        model.half()
+
     return model
 
 # =========================
-# PREDICT
+# CARGAR MODELOS
 # =========================
-def predict(model, image_path):
-    image = Image.open(image_path).convert("RGB")
-    image = transform(image).unsqueeze(0).to(DEVICE)
+models_dict = {}
 
-    with torch.no_grad():
-        outputs = model(image)
-        _, pred = torch.max(outputs, 1)
-
-    return pred.item()
-
-# =========================
-# EVALUAR MODELO
-# =========================
-def evaluate_model(model):
-    correct = 0
-    total = 0
-
-    for label_idx, cls in enumerate(CLASSES):
-        folder = os.path.join(TEST_DIR, cls)
-
-        for img_name in os.listdir(folder):
-            img_path = os.path.join(folder, img_name)
-
-            try:
-                pred = predict(model, img_path)
-                if pred == label_idx:
-                    correct += 1
-                total += 1
-            except:
-                continue
-
-    acc = correct / total if total > 0 else 0
-    return acc
+print("🔄 Cargando modelos...")
+for file in os.listdir(MODELS_DIR):
+    if file.endswith(".pth"):
+        path = os.path.join(MODELS_DIR, file)
+        print(f"   → {file}")
+        models_dict[file] = load_model(path)
 
 # =========================
-# MAIN
+# EVALUACIÓN
 # =========================
-if __name__ == "__main__":
+results = {name: 0 for name in models_dict}
+total = 0
 
-    # 1. Descargar dataset
-    if not os.path.exists(TEST_DIR):
-        download_data()
+print("\n🚀 Evaluando...")
 
-    # 2. Cargar modelos
-    models = {}
-    for file in os.listdir(MODELS_DIR):
-        if file.endswith(".pth"):
-            path = os.path.join(MODELS_DIR, file)
-            print(f"\nCargando {file}...")
-            models[file] = load_model(path)
+for root, _, files in os.walk(TEST_DIR):
+    for img_name in files:
 
-    # 3. Evaluar
-    results = {}
+        img_path = os.path.join(root, img_name)
+        true_label = os.path.basename(root)
 
-    for name, model in models.items():
-        print(f"\nEvaluando {name}...")
-        acc = evaluate_model(model)
-        results[name] = acc
-        print(f"Accuracy: {acc*100:.2f}%")
+        try:
+            img = Image.open(img_path).convert("RGB")
+        except:
+            continue
 
-    # 4. Ranking final
-    print("\n🏆 RESULTADOS FINALES:")
-    sorted_results = sorted(results.items(), key=lambda x: x[1], reverse=True)
+        img = transform(img).unsqueeze(0).to(DEVICE)
 
-    for name, acc in sorted_results:
-        print(f"{name} → {acc*100:.2f}%")
+        # FP16 si GPU
+        if DEVICE.type == "cuda":
+            img = img.half()
 
-    print(f"\n🥇 Mejor modelo: {sorted_results[0][0]}")
+        total += 1
+
+        with torch.no_grad():
+            for model_name, model in models_dict.items():
+
+                outputs = model(img)
+                pred = torch.argmax(outputs, 1)
+                pred_label = CLASS_NAMES[pred.item()]
+
+                if pred_label == true_label:
+                    results[model_name] += 1
+
+# =========================
+# RESULTADOS
+# =========================
+print("\n🏆 RESULTADOS FINALES:\n")
+
+for model_name, correct in results.items():
+    acc = correct / total * 100
+    print(f"{model_name} → {acc:.2f}%")
+
+print(f"\n📊 Total imágenes evaluadas: {total}")

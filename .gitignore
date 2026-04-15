@@ -3,7 +3,8 @@ __pycache__/
 *.pyc
 
 # Modelos
-
+models/
+modelos_descartados/
 # Datos
 data/
 data_raw/
