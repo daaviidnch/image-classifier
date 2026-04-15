@@ -2,90 +2,101 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torchvision import datasets, models, transforms
-from torch.utils.data import DataLoader
-import os
+from torchvision.models import EfficientNet_B1_Weights
+from torch.utils.data import DataLoader, Subset
 import json
+import random
 
 # =========================
 # CONFIG
 # =========================
-DATA_DIR = "data"
+DATA_DIR = "data_full"
 BATCH_SIZE = 32
-EPOCHS_FREEZE = 5
-EPOCHS_FINETUNE = 10
-LR = 0.0003
-NUM_CLASSES = 10
+EPOCHS_PHASE1 = 5
+EPOCHS_PHASE2 = 5
+LR_PHASE1 = 5e-4
+LR_PHASE2 = 1e-5
+VAL_SPLIT = 0.2
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # =========================
 # TRANSFORMS
 # =========================
+weights = EfficientNet_B1_Weights.DEFAULT
+mean = weights.transforms().mean
+std = weights.transforms().std
+
 train_transforms = transforms.Compose([
-    transforms.Resize((240, 240)),
+    transforms.Resize((256, 256)),
     transforms.RandomResizedCrop(224),
     transforms.RandomHorizontalFlip(),
     transforms.RandomRotation(15),
-    transforms.ColorJitter(brightness=0.1, contrast=0.1),
+    transforms.ColorJitter(brightness=0.15, contrast=0.15),
     transforms.ToTensor(),
-    transforms.Normalize(
-        mean=[0.485, 0.456, 0.406],
-        std=[0.229, 0.224, 0.225]
-    )
+    transforms.Normalize(mean=mean, std=std),
 ])
 
 val_transforms = transforms.Compose([
-    transforms.Resize((240, 240)),
-    transforms.CenterCrop(224),
+    transforms.Resize((224, 224)),
     transforms.ToTensor(),
-    transforms.Normalize(
-        mean=[0.485, 0.456, 0.406],
-        std=[0.229, 0.224, 0.225]
-    )
+    transforms.Normalize(mean=mean, std=std),
 ])
 
 # =========================
-# DATASETS
+# DATASET (SIN DATA LEAKAGE)
 # =========================
-train_dataset = datasets.ImageFolder(os.path.join(DATA_DIR, "train"), transform=train_transforms)
-val_dataset = datasets.ImageFolder(os.path.join(DATA_DIR, "val"), transform=val_transforms)
+full_dataset = datasets.ImageFolder(DATA_DIR)
+
+with open("classes.json", "w") as f:
+    json.dump(full_dataset.classes, f)
+
+print("Clases:", full_dataset.classes)
+
+indices = list(range(len(full_dataset)))
+random.shuffle(indices)
+
+split = int(len(indices) * (1 - VAL_SPLIT))
+train_idx = indices[:split]
+val_idx = indices[split:]
+
+train_dataset = Subset(
+    datasets.ImageFolder(DATA_DIR, transform=train_transforms),
+    train_idx
+)
+
+val_dataset = Subset(
+    datasets.ImageFolder(DATA_DIR, transform=val_transforms),
+    val_idx
+)
 
 train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=0)
 val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
 
-print(f"Clases: {train_dataset.classes}")
-
-# 🔥 Guardar clases
-with open("classes.json", "w") as f:
-    json.dump(train_dataset.classes, f)
+train_size = len(train_dataset)
+val_size = len(val_dataset)
 
 # =========================
 # MODEL
 # =========================
-model = models.efficientnet_b1(weights=models.EfficientNet_B1_Weights.DEFAULT)
+model = models.efficientnet_b1(weights=weights)
 
-# Cambiar clasificador
 in_features = model.classifier[1].in_features
-model.classifier[1] = nn.Linear(in_features, NUM_CLASSES)
+model.classifier[1] = nn.Linear(in_features, len(full_dataset.classes))
 
 model = model.to(DEVICE)
 
 # =========================
-# LOSS
+# FUNC TRAIN
 # =========================
-criterion = nn.CrossEntropyLoss()
-
-# =========================
-# TRAIN FUNCTION
-# =========================
-def train_model(epochs, optimizer, scheduler=None):
-    best_acc = 0.0
+def train_model(model, optimizer, epochs, phase_name):
+    global best_acc
 
     for epoch in range(epochs):
-        print(f"\nEpoch {epoch+1}/{epochs}")
-        print("-" * 20)
+        print(f"\n[{phase_name}] Epoch {epoch+1}/{epochs}")
+        print("-" * 25)
 
-        # ===== TRAIN =====
+        # TRAIN
         model.train()
         running_loss = 0.0
         correct = 0
@@ -94,7 +105,6 @@ def train_model(epochs, optimizer, scheduler=None):
             inputs, labels = inputs.to(DEVICE), labels.to(DEVICE)
 
             optimizer.zero_grad()
-
             outputs = model(inputs)
             loss = criterion(outputs, labels)
 
@@ -105,12 +115,12 @@ def train_model(epochs, optimizer, scheduler=None):
             _, preds = torch.max(outputs, 1)
             correct += torch.sum(preds == labels.data)
 
-        train_loss = running_loss / len(train_dataset)
-        train_acc = correct.double() / len(train_dataset)
+        train_loss = running_loss / train_size
+        train_acc = correct.double() / train_size
 
         print(f"Train Loss: {train_loss:.4f} | Acc: {train_acc:.4f}")
 
-        # ===== VALIDATION =====
+        # VALIDATION
         model.eval()
         running_loss = 0.0
         correct = 0
@@ -126,49 +136,47 @@ def train_model(epochs, optimizer, scheduler=None):
                 _, preds = torch.max(outputs, 1)
                 correct += torch.sum(preds == labels.data)
 
-        val_loss = running_loss / len(val_dataset)
-        val_acc = correct.double() / len(val_dataset)
+        val_loss = running_loss / val_size
+        val_acc = correct.double() / val_size
 
         print(f"Val Loss: {val_loss:.4f} | Acc: {val_acc:.4f}")
 
-        # guardar mejor modelo
         if val_acc > best_acc:
             best_acc = val_acc
             torch.save(model.state_dict(), "best_model.pth")
             print("🔥 Modelo guardado!")
 
-        if scheduler:
-            scheduler.step(val_loss)
-
-    print(f"\nBest Val Acc: {best_acc:.4f}")
+# =========================
+# LOSS
+# =========================
+criterion = nn.CrossEntropyLoss()
+best_acc = 0.0
 
 # =========================
-# MAIN
+# 🔥 FASE 1 (FREEZE BACKBONE)
 # =========================
-if __name__ == "__main__":
+for param in model.features.parameters():
+    param.requires_grad = False
 
-    # =========================
-    # FASE 1: FREEZE
-    # =========================
-    print("\n🔒 Fase 1: Entrenando SOLO el classifier")
+optimizer = optim.Adam(model.parameters(), lr=LR_PHASE1)
 
-    for param in model.features.parameters():
-        param.requires_grad = False
+print("\n🔥 FASE 1: Entrenando classifier...")
+train_model(model, optimizer, EPOCHS_PHASE1, "FASE 1")
 
-    optimizer = optim.Adam(model.classifier.parameters(), lr=LR, weight_decay=1e-4)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=2)
+# =========================
+# 🔥 FASE 2 (FINE-TUNING)
+# =========================
+print("\n🔥 FASE 2: Fine-tuning...")
 
-    train_model(EPOCHS_FREEZE, optimizer, scheduler)
+# desbloquear últimas capas
+for param in model.features.parameters():
+    param.requires_grad = False
 
-    # =========================
-    # FASE 2: FINETUNE
-    # =========================
-    print("\n🔥 Fase 2: Fine-tuning completo")
+for param in model.features[-2:].parameters():
+    param.requires_grad = True
 
-    for param in model.parameters():
-        param.requires_grad = True
+optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=LR_PHASE2)
 
-    optimizer = optim.Adam(model.parameters(), lr=LR/10, weight_decay=1e-4)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=2)
+train_model(model, optimizer, EPOCHS_PHASE2, "FASE 2")
 
-    train_model(EPOCHS_FINETUNE, optimizer, scheduler)
+print(f"\n🏁 Best Val Acc: {best_acc:.4f}")
